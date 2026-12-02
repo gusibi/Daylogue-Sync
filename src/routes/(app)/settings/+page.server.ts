@@ -1,6 +1,7 @@
 import type { PageServerLoad, Actions } from './$types';
 import { fail } from '@sveltejs/kit';
 import { wipeSpace } from '$lib/server/records';
+import { SERVER_VERSION } from '$lib/server/version';
 import { WIPE_PHRASE } from '$lib/confirm';
 
 export const load: PageServerLoad = async ({ platform }) => {
@@ -13,7 +14,7 @@ export const load: PageServerLoad = async ({ platform }) => {
 
   return {
     protocol: 1,
-    serverVersion: '0.1.0',
+    serverVersion: SERVER_VERSION,
     currentSeq,
     wipePhrase: WIPE_PHRASE
   };

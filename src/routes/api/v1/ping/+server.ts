@@ -1,5 +1,6 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
 import { verifySyncToken, listSpaceMembers } from '$lib/server/auth';
+import { SERVER_VERSION } from '$lib/server/version';
 
 export const GET: RequestHandler = async ({ request, platform }) => {
   const db = platform?.env?.DB;
@@ -19,7 +20,7 @@ export const GET: RequestHandler = async ({ request, platform }) => {
   return json({
     ok: true,
     protocol: 1,
-    server: '0.1.0',
+    server: SERVER_VERSION,
     time: Date.now(),
     user: {
       id: auth.userId,

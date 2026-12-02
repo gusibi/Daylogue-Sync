@@ -26,7 +26,7 @@
       </div>
       <div class="flex justify-between py-1 border-b border-border">
         <span class="text-muted-foreground">服务端版本</span>
-        <span class="font-mono">v{data.serverVersion}</span>
+        <span class="font-mono">{data.serverVersion}</span>
       </div>
       <div class="flex justify-between py-1">
         <span class="text-muted-foreground">全局单调游标 (seq)</span>
