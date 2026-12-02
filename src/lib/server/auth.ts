@@ -138,6 +138,81 @@ export async function verifySyncToken(
   };
 }
 
+export const MEMBER_COLORS = ['blue', 'rose', 'emerald', 'amber', 'violet', 'teal'] as const;
+
+export interface FamilyMember {
+  id: string;
+  name: string;
+  color: string;
+  updatedAt: number;
+}
+
+/**
+ * 列出同一空间（家庭组）下的所有成员，自动补齐默认标识色
+ */
+export async function listSpaceMembers(db: D1Database, spaceId: string): Promise<FamilyMember[]> {
+  let rows: Array<{ id: string; name: string; color?: string | null; updated_at: number }> = [];
+  try {
+    const res = await db
+      .prepare(
+        `SELECT id, name, color, updated_at
+         FROM users
+         WHERE space_id = ?1
+         ORDER BY created_at ASC, id ASC`
+      )
+      .bind(spaceId)
+      .all<{ id: string; name: string; color: string | null; updated_at: number }>();
+    rows = res.results || [];
+  } catch {
+    // 兼容尚未执行 0003 迁移（无 color 列）的数据库实例
+    const res = await db
+      .prepare(
+        `SELECT id, name, updated_at
+         FROM users
+         WHERE space_id = ?1
+         ORDER BY created_at ASC, id ASC`
+      )
+      .bind(spaceId)
+      .all<{ id: string; name: string; updated_at: number }>();
+    rows = res.results || [];
+  }
+
+  if (rows.length > 0) {
+    return rows.map((row, idx) => ({
+      id: row.id,
+      name: row.name,
+      color: row.color && row.color.trim() ? row.color.trim() : MEMBER_COLORS[idx % MEMBER_COLORS.length],
+      updatedAt: row.updated_at || 0
+    }));
+  }
+
+  // 兜底：历史库尚未建立 users 行时，从有效 tokens 派生展示成员
+  const tokenRows = await db
+    .prepare(
+      `SELECT id, name, user_id, created_at
+       FROM tokens
+       WHERE space_id = ?1 AND revoked_at IS NULL
+       ORDER BY created_at ASC, id ASC`
+    )
+    .bind(spaceId)
+    .all<{ id: string; name: string; user_id: string | null; created_at: number }>();
+
+  const seen = new Set<string>();
+  const fallback: FamilyMember[] = [];
+  for (const row of tokenRows.results || []) {
+    const uid = row.user_id || `usr_${row.id.replace(/^tok_/, '')}`;
+    if (seen.has(uid)) continue;
+    seen.add(uid);
+    fallback.push({
+      id: uid,
+      name: row.name,
+      color: MEMBER_COLORS[fallback.length % MEMBER_COLORS.length],
+      updatedAt: row.created_at || 0
+    });
+  }
+  return fallback;
+}
+
 /**
  * IP 登录限速：10 分钟内失败不得超过 5 次
  */

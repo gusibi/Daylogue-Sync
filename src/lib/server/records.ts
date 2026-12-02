@@ -25,6 +25,7 @@ export interface PushOptions {
 
 export interface PushResult {
   accepted: string[];
+  rejected: string[];
   conflicts: SyncEnvelope[];
   cursor: number;
 }
@@ -58,20 +59,55 @@ export async function pushBatch(db: D1Database, opts: PushOptions): Promise<Push
   const startTime = Date.now();
   const { spaceId, deviceId, deviceName, platform, tokenId, records } = opts;
   if (!records || records.length === 0) {
-    return { accepted: [], conflicts: [], cursor: await getCurrentSeq(db) };
+    return { accepted: [], rejected: [], conflicts: [], cursor: await getCurrentSeq(db) };
   }
 
+  // 所有 setting / user_setting 不参与自动同步：直接确认以兼容未升级客户端的 outbox 清理，不落库
+  const ignoredSettingIds: string[] = [];
+  const activeRecords: SyncEnvelope[] = [];
+  for (const rec of records) {
+    if (rec.type === 'setting' || rec.type === 'user_setting') {
+      ignoredSettingIds.push(rec.id);
+    } else {
+      activeRecords.push(rec);
+    }
+  }
+
+  if (activeRecords.length === 0) {
+    return {
+      accepted: ignoredSettingIds,
+      rejected: [],
+      conflicts: [],
+      cursor: await getCurrentSeq(db)
+    };
+  }
+
+  const callerUid = opts.userId?.trim() ? opts.userId.trim() : null;
   const statements: D1PreparedStatement[] = [];
   const now = Date.now();
-  for (const rec of records) {
+  for (const rec of activeRecords) {
+    const incomingDeleted = rec.deleted ? 1 : 0;
+    const insertUid = callerUid || rec.uid || 'usr_default';
     // Decide against the version present at commit time, not a previous SELECT.
     statements.push(db.prepare(
       `UPDATE meta SET value = CAST(value AS INTEGER) + 1
        WHERE key = 'seq' AND NOT EXISTS (
          SELECT 1 FROM records
-         WHERE space_id = ?1 AND type = ?2 AND id = ?3 AND hlc >= ?4
+         WHERE space_id = ?1 AND type = ?2 AND id = ?3
+           AND (
+             hlc >= ?4
+             OR NOT (
+               ?5 IS NULL
+               OR uid = ?5
+               OR uid = 'usr_default'
+               OR uid = ''
+               OR uid IS NULL
+               OR type IN ('session', 'tag', 'diary')
+               OR (type = 'todo' AND ?6 = 0)
+             )
+           )
        )`
-    ).bind(spaceId, rec.type, rec.id, rec.hlc));
+    ).bind(spaceId, rec.type, rec.id, rec.hlc, callerUid, incomingDeleted));
     statements.push(db.prepare(
       `INSERT INTO records (space_id, type, id, v, data, deleted, hlc, ts, device_id, uid, seq, updated_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
@@ -79,12 +115,35 @@ export async function pushBatch(db: D1Database, opts: PushOptions): Promise<Push
        ON CONFLICT(space_id, type, id) DO UPDATE SET
          v = excluded.v, data = excluded.data, deleted = excluded.deleted,
          hlc = excluded.hlc, ts = excluded.ts, device_id = excluded.device_id,
-         uid = excluded.uid, seq = excluded.seq, updated_at = excluded.updated_at
-       WHERE excluded.hlc > records.hlc
+         uid = CASE
+           WHEN records.uid IS NULL OR records.uid = '' OR records.uid = 'usr_default' THEN excluded.uid
+           ELSE records.uid
+         END,
+         seq = excluded.seq, updated_at = excluded.updated_at
+       WHERE excluded.hlc > records.hlc AND (
+         ?12 IS NULL
+         OR records.uid = ?12
+         OR records.uid = 'usr_default'
+         OR records.uid = ''
+         OR records.uid IS NULL
+         OR records.type IN ('session', 'tag', 'diary')
+         OR (records.type = 'todo' AND excluded.deleted = 0)
+       )
        RETURNING id`
-    ).bind(spaceId, rec.type, rec.id, rec.v ?? 1,
-      rec.deleted ? null : JSON.stringify(rec.data ?? {}), rec.deleted ? 1 : 0,
-      rec.hlc, rec.ts ?? now, deviceId, rec.uid || opts.userId || 'usr_default', now));
+    ).bind(
+      spaceId,
+      rec.type,
+      rec.id,
+      rec.v ?? 1,
+      rec.deleted ? null : JSON.stringify(rec.data ?? {}),
+      incomingDeleted,
+      rec.hlc,
+      rec.ts ?? now,
+      deviceId,
+      insertUid,
+      now,
+      callerUid
+    ));
     // Return conflicts from the same transaction, including the actual winner.
     statements.push(db.prepare(
       'SELECT type, id, v, uid, hlc, ts, deleted, data, seq FROM records WHERE space_id = ?1 AND type = ?2 AND id = ?3'
@@ -92,13 +151,17 @@ export async function pushBatch(db: D1Database, opts: PushOptions): Promise<Push
   }
   statements.push(db.prepare("SELECT CAST(value AS INTEGER) AS seq FROM meta WHERE key = 'seq'"));
   const results = await db.batch<Partial<StoredRecord>>(statements);
-  const accepted: string[] = [];
+  const accepted: string[] = [...ignoredSettingIds];
+  const rejected: string[] = [];
   const conflicts: SyncEnvelope[] = [];
-  records.forEach((rec, i) => {
+  activeRecords.forEach((rec, i) => {
     if (results[i * 3 + 1].results.length > 0) {
       accepted.push(rec.id);
     } else {
       const winner = results[i * 3 + 2].results[0];
+      if (callerUid && winner && typeof winner.hlc === 'string' && rec.hlc > winner.hlc) {
+        rejected.push(rec.id);
+      }
       conflicts.push(envelope(winner));
     }
   });
@@ -138,6 +201,7 @@ export async function pushBatch(db: D1Database, opts: PushOptions): Promise<Push
 
   return {
     accepted,
+    rejected,
     conflicts,
     cursor: finalSeq
   };
@@ -151,31 +215,47 @@ export async function pullSince(
   spaceId: string,
   since: number,
   limit: number = 500,
-  deviceId?: string
+  deviceId?: string,
+  viewerUid?: string
 ): Promise<{ records: SyncEnvelope[]; next: number; hasMore: boolean }> {
   const safeLimit = Math.min(Math.max(1, limit), 1000);
-  const rows = await db
-    .prepare(
-      `SELECT type, id, v, data, deleted, hlc, ts, seq, uid
+  const uidFilter = viewerUid?.trim() ? viewerUid.trim() : null;
+  const pullSql = `SELECT type, id, v, data, deleted, hlc, ts, seq, uid
        FROM records
-       WHERE space_id = ?1 AND seq > ?2
+       WHERE space_id = ?1
+         AND seq > ?2
+         AND type NOT IN ('setting', 'user_setting')
+         AND (
+           ?3 IS NULL
+           OR NOT (
+             type = 'message'
+             AND deleted = 0
+             AND (
+               COALESCE(json_extract(data, '$.isInspire'), 0) = 1
+               OR COALESCE(json_extract(data, '$.sessionKey'), '') = 'inspire_session'
+             )
+             AND COALESCE(uid, '') != ?3
+           )
+         )
        ORDER BY seq ASC
-       LIMIT ?3`
-    )
-    .bind(spaceId, since, safeLimit + 1)
-    .all<{
-      type: string;
-      id: string;
-      v: number;
-      data: string | null;
-      deleted: number;
-      hlc: string;
-      ts: number;
-      seq: number;
-      uid: string;
-    }>();
+       LIMIT ?4`;
 
-  const results = rows.results || [];
+  const [rows, maxSeqRes] = await db.batch<any>([
+    db.prepare(pullSql).bind(spaceId, since, uidFilter, safeLimit + 1),
+    db.prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM records WHERE space_id = ?1').bind(spaceId)
+  ]);
+
+  const results = (rows.results || []) as Array<{
+    type: string;
+    id: string;
+    v: number;
+    data: string | null;
+    deleted: number;
+    hlc: string;
+    ts: number;
+    seq: number;
+    uid: string;
+  }>;
   const hasMore = results.length > safeLimit;
   const sliced = hasMore ? results.slice(0, safeLimit) : results;
 
@@ -201,7 +281,9 @@ export async function pullSince(
     };
   });
 
-  const nextCursor = records.length > 0 ? (records[records.length - 1].seq ?? since) : since;
+  const lastRecordSeq = records.length > 0 ? (records[records.length - 1].seq ?? since) : since;
+  const snapshotMaxSeq = Number((maxSeqRes.results?.[0] as { max_seq?: number } | undefined)?.max_seq ?? 0);
+  const nextCursor = hasMore ? lastRecordSeq : Math.max(since, lastRecordSeq, snapshotMaxSeq);
 
   if (deviceId) {
     // Only `since` acknowledges a cursor already saved by this device.
@@ -289,4 +371,129 @@ export async function wipeSpace(
   await db.prepare('DELETE FROM blobs WHERE space_id = ?1').bind(spaceId).run().catch(() => {});
 
   return { ok: true, cursor };
+}
+
+const PRESET_PROVIDER_URLS = [
+  'https://generativelanguage.googleapis.com/v1beta',
+  'https://api.openai.com/v1',
+  'https://api.deepseek.com',
+  'https://api.anthropic.com',
+  'https://openrouter.ai/api/v1'
+];
+
+export interface UserAiSettingsPayload {
+  models: {
+    providers: Record<string, any>;
+    assignments: Record<string, any>;
+  };
+  ai?: {
+    thinkingEffort?: string;
+    timeoutSecs?: number;
+    contextMessageCount?: number;
+    aiPreferences?: Record<string, any> | null;
+  };
+}
+
+/**
+ * 校验模型配置是否包含至少一个真正可用的供应商（非空占位符）
+ */
+export function hasUsableProviderConfig(providers: unknown): boolean {
+  if (!providers || typeof providers !== 'object' || Array.isArray(providers)) {
+    return false;
+  }
+  for (const val of Object.values(providers as Record<string, any>)) {
+    if (!val || typeof val !== 'object') continue;
+    const key = typeof val.apiKey === 'string' ? val.apiKey.trim() : '';
+    const url = typeof val.baseUrl === 'string' ? val.baseUrl.trim() : '';
+    const hasModels = Array.isArray(val.models) && val.models.length > 0;
+    const isPresetWithoutKey =
+      PRESET_PROVIDER_URLS.some((preset) => preset.toLowerCase() === url.toLowerCase()) && !key;
+    if (key.length > 0 || (url.length > 0 && !isPresetWithoutKey) || hasModels) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 按 uid 手动上传当前成员的 AI 配置（独立于自动同步流）
+ */
+export async function saveUserAiSettings(
+  db: D1Database,
+  spaceId: string,
+  userId: string,
+  deviceId: string,
+  payload: UserAiSettingsPayload
+): Promise<{ ok: true; updatedAt: number } | { ok: false; code: 'missing_uid' | 'empty_ai_config'; error: string }> {
+  const uid = userId?.trim();
+  if (!uid) {
+    return { ok: false, code: 'missing_uid', error: 'Token is not bound to a family member' };
+  }
+  if (!payload?.models || !hasUsableProviderConfig(payload.models.providers)) {
+    return { ok: false, code: 'empty_ai_config', error: 'Cannot upload empty AI model configuration' };
+  }
+
+  const now = Date.now();
+  const hlc = `${String(now).padStart(13, '0')}-0000-${deviceId || 'manual_settings'}`;
+  const serialized = JSON.stringify({
+    models: {
+      providers: payload.models.providers,
+      assignments: payload.models.assignments ?? {}
+    },
+    ai: payload.ai ?? {}
+  });
+
+  await db.batch([
+    db.prepare("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'seq'"),
+    db
+      .prepare(
+        `INSERT INTO records (space_id, type, id, v, data, deleted, hlc, ts, device_id, uid, seq, updated_at)
+         VALUES (?1, 'user_setting', ?2, 1, ?3, 0, ?4, ?5, ?6, ?2,
+           (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), ?5)
+         ON CONFLICT(space_id, type, id) DO UPDATE SET
+           v = excluded.v,
+           data = excluded.data,
+           deleted = 0,
+           hlc = excluded.hlc,
+           ts = excluded.ts,
+           device_id = excluded.device_id,
+           uid = excluded.uid,
+           seq = excluded.seq,
+           updated_at = excluded.updated_at`
+      )
+      .bind(spaceId, uid, serialized, hlc, now, deviceId || 'manual_settings')
+  ]);
+
+  return { ok: true, updatedAt: now };
+}
+
+/**
+ * 按 uid 手动获取当前成员的 AI 配置（仅返回当前成员自己的配置）
+ */
+export async function getUserAiSettings(
+  db: D1Database,
+  spaceId: string,
+  userId: string
+): Promise<{ exists: boolean; updatedAt: number | null; settings: UserAiSettingsPayload | null }> {
+  const uid = userId?.trim();
+  if (!uid) {
+    return { exists: false, updatedAt: null, settings: null };
+  }
+  const row = await db
+    .prepare(
+      `SELECT data, updated_at FROM records
+       WHERE space_id = ?1 AND type = 'user_setting' AND id = ?2 AND deleted = 0`
+    )
+    .bind(spaceId, uid)
+    .first<{ data: string | null; updated_at: number | null }>();
+
+  if (!row || !row.data) {
+    return { exists: false, updatedAt: null, settings: null };
+  }
+  try {
+    const parsed = JSON.parse(row.data) as UserAiSettingsPayload;
+    return { exists: true, updatedAt: row.updated_at ?? null, settings: parsed };
+  } catch {
+    return { exists: false, updatedAt: null, settings: null };
+  }
 }

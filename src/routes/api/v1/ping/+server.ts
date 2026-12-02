@@ -1,5 +1,5 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
-import { verifySyncToken } from '$lib/server/auth';
+import { verifySyncToken, listSpaceMembers } from '$lib/server/auth';
 
 export const GET: RequestHandler = async ({ request, platform }) => {
   const db = platform?.env?.DB;
@@ -13,6 +13,9 @@ export const GET: RequestHandler = async ({ request, platform }) => {
     return json({ ok: false, error: 'Invalid or revoked token' }, { status: 401 });
   }
 
+  const spaceId = auth.spaceId || 'default';
+  const members = await listSpaceMembers(db, spaceId);
+
   return json({
     ok: true,
     protocol: 1,
@@ -21,6 +24,7 @@ export const GET: RequestHandler = async ({ request, platform }) => {
     user: {
       id: auth.userId,
       name: auth.userName
-    }
+    },
+    members
   });
 };

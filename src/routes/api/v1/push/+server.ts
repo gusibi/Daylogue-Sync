@@ -48,6 +48,7 @@ export const POST: RequestHandler = async ({ request, platform }) => {
     return json({
       ok: true,
       accepted: result.accepted,
+      rejected: result.rejected,
       conflicts: result.conflicts,
       cursor: result.cursor
     });

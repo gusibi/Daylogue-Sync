@@ -1,15 +1,17 @@
 import type { PageServerLoad, Actions } from './$types';
 import { fail } from '@sveltejs/kit';
 import { deleteRecord as deleteSyncRecord } from '$lib/server/records';
+import { listSpaceMembers } from '$lib/server/auth';
 
 export const load: PageServerLoad = async ({ url, platform }) => {
   const db = platform?.env?.DB;
   if (!db) {
-    return { records: [], total: 0, tab: 'all', q: '', showDeleted: false };
+    return { records: [], members: [], total: 0, tab: 'all', q: '', uid: 'all', showDeleted: false };
   }
 
   const tab = url.searchParams.get('tab') || 'all';
   const q = url.searchParams.get('q') || '';
+  const uid = url.searchParams.get('uid') || 'all';
   const showDeleted = url.searchParams.get('deleted') === '1';
   const page = parseInt(url.searchParams.get('page') || '1', 10);
   const pageSize = 50;
@@ -20,7 +22,7 @@ export const load: PageServerLoad = async ({ url, platform }) => {
            COALESCE(u.name, r.uid) as user_name
     FROM records r
     LEFT JOIN users u ON u.id = r.uid
-    WHERE 1=1
+    WHERE r.space_id = 'default'
   `;
   const params: any[] = [];
 
@@ -34,6 +36,11 @@ export const load: PageServerLoad = async ({ url, platform }) => {
   } else if (tab !== 'all') {
     query += ' AND r.type = ?';
     params.push(tab);
+  }
+
+  if (uid !== 'all') {
+    query += ' AND r.uid = ?';
+    params.push(uid);
   }
 
   // 是否显示已删除
@@ -51,21 +58,23 @@ export const load: PageServerLoad = async ({ url, platform }) => {
   query += ' ORDER BY r.ts DESC LIMIT ? OFFSET ?';
   params.push(pageSize, offset);
 
-  const stmt = db.prepare(query);
-  const rows = await stmt.bind(...params).all<{
-    type: string;
-    id: string;
-    v: number;
-    data: string | null;
-    deleted: number;
-    hlc: string;
-    ts: number;
-    device_id: string;
-    seq: number;
-    updated_at: number;
-    uid: string;
-    user_name: string;
-  }>();
+  const [rows, members] = await Promise.all([
+    db.prepare(query).bind(...params).all<{
+      type: string;
+      id: string;
+      v: number;
+      data: string | null;
+      deleted: number;
+      hlc: string;
+      ts: number;
+      device_id: string;
+      seq: number;
+      updated_at: number;
+      uid: string;
+      user_name: string;
+    }>(),
+    listSpaceMembers(db, 'default')
+  ]);
 
   const records = (rows.results || []).map((r) => ({
     type: r.type,
@@ -84,8 +93,10 @@ export const load: PageServerLoad = async ({ url, platform }) => {
 
   return {
     records,
+    members,
     tab,
     q,
+    uid,
     showDeleted,
     page
   };

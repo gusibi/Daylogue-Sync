@@ -52,7 +52,7 @@
   <div class="flex items-center space-x-1 border-b border-border overflow-x-auto pb-1 text-xs">
     {#each tabs as t}
       <a
-        href="?tab={t.id}&q={data.q}&deleted={data.showDeleted ? '1' : '0'}"
+        href="?tab={t.id}&q={data.q}&uid={data.uid}&deleted={data.showDeleted ? '1' : '0'}"
         class="px-3 py-1.5 rounded-md font-medium whitespace-nowrap transition-colors {data.tab === t.id
           ? 'bg-primary text-primary-foreground'
           : 'text-muted-foreground hover:bg-muted hover:text-foreground'}"
@@ -72,6 +72,19 @@
       placeholder="搜索 ID 或内容关键词..."
       class="rounded-md border border-input bg-background px-3 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring w-64"
     />
+    {#if data.members && data.members.length > 0}
+      <select
+        name="uid"
+        value={data.uid}
+        onchange={(e) => (e.currentTarget.form as HTMLFormElement).submit()}
+        class="rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+      >
+        <option value="all">全部成员</option>
+        {#each data.members as m}
+          <option value={m.id}>{m.name}</option>
+        {/each}
+      </select>
+    {/if}
     <label class="flex items-center space-x-1.5 text-xs text-muted-foreground select-none cursor-pointer">
       <input
         type="checkbox"

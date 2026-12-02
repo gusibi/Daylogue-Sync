@@ -1,5 +1,5 @@
 import { json, type RequestHandler } from '@sveltejs/kit';
-import { verifySyncToken } from '$lib/server/auth';
+import { verifySyncToken, listSpaceMembers } from '$lib/server/auth';
 import { pullSince } from '$lib/server/records';
 
 const corsHeaders = {
@@ -48,13 +48,21 @@ async function handlePull(url: URL, request: Request, platform: any) {
   const deviceId = request.headers.get('X-Device-Id') || undefined;
 
   try {
-    const result = await pullSince(db, auth.spaceId, since, limit, deviceId);
+    const [result, members] = await Promise.all([
+      pullSince(db, auth.spaceId, since, limit, deviceId, auth.userId),
+      listSpaceMembers(db, auth.spaceId)
+    ]);
     return json(
       {
         ok: true,
+        user: {
+          id: auth.userId,
+          name: auth.userName
+        },
         records: result.records,
         next: result.next,
-        hasMore: result.hasMore
+        hasMore: result.hasMore,
+        members
       },
       { headers: corsHeaders }
     );

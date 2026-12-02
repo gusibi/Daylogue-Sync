@@ -76,7 +76,15 @@ interface SyncEnvelope<T = Record<string, unknown>> {
   "user": {
     "id": "usr_01jk98az",
     "name": "爸爸"
-  }
+  },
+  "members": [
+    {
+      "id": "usr_01jk98az",
+      "name": "爸爸",
+      "color": "blue",
+      "updatedAt": 1763184000000
+    }
+  ]
 }
 ```
 - **Response 401**: Token 无效或已吊销。
@@ -105,15 +113,20 @@ interface SyncEnvelope<T = Record<string, unknown>> {
   4. 冲突返回事务内读取到的服务端版本。客户端按 HLC 合并；不能覆盖上传期间又产生的较新本地编辑。
   5. `accepted` 只确认本次请求的记录版本。客户端按 type/id/HLC 清除对应快照，不按 id 清空后来新增的待发修改。
   6. 后台删除单条记录和清空空间也必须在同一事务内分配序号并写入墓碑；事务失败时计数器与记录一起回滚。
-  7. 成功提交后再更新设备活跃信息和统计日志。日志不参与业务提交结果。
+  7. 家庭组协作与权限保护：
+     - 所有 `setting` / `user_setting` 记录不参与自动 `push` / `pull`（旧客户端推来的 `setting` 直接归入 `accepted` 返回，不落库也不下发），避免不同设备或家庭成员之间互相覆盖配置。
+     - 更新已有记录时保留原作者 `uid`（不覆盖为后来编辑者的 `uid`）；仅对空/默认占位 `usr_default` 进行认领补全。
+     - `todo` 允许家庭成员协作更新（如共同勾选完成状态），但禁止非作者删除；`message` 与 `bill` 仅允许作者修改或删除；`session`、`tag`、`diary` 允许协作更新。越权请求被拒并记入 `rejected`，同时通过 `conflicts` 下发服务端权威版本供客户端回滚。
+  8. 成功提交后再更新设备活跃信息和统计日志。日志不参与业务提交结果。
 
 - **Response 200**:
 ```json
 {
   "ok": true,
   "accepted": ["msg_uuid_1", "todo_uuid_2"],
+  "rejected": [],
   "conflicts": [
-    /* 发生冲突时服务端保留的 SyncEnvelope */
+    /* 发生冲突或越权被拒时服务端保留的 SyncEnvelope */
   ],
   "cursor": 128
 }
@@ -136,9 +149,13 @@ interface SyncEnvelope<T = Record<string, unknown>> {
     /* SyncEnvelope 附带 seq 字段 */
   ],
   "next": 150,
-  "hasMore": false
+  "hasMore": false,
+  "members": [
+    /* 当前空间（家庭组）的成员目录 */
+  ]
 }
 ```
+- **隔离规则**：`pull` 自动过滤所有 `setting` / `user_setting`，并且对 `isInspire === true` 或 `sessionKey === 'inspire_session'` 的非删除灵感消息按当前 Token 对应的 `uid` 严格隔离，仅对作者本人返回。
 
 #### 游标的含义与推进规则
 
@@ -167,28 +184,17 @@ D1 的原子回滚保证参见 [官方 batch 文档](https://developers.cloudfla
 
 ---
 
-### 3.5 危险区清空远端：`POST /api/v1/wipe`
-清空或墓碑化所有远端数据，需要精确确认短语。
+### 3.5 手动 AI 配置同步：`GET / PUT /api/v1/settings`
+按当前 Token 绑定的家庭成员 `uid` 独立存储与同步个人 AI 配置（模型供应商、模型分配、AI 偏好等），不参与自动同步；语言、主题等设备偏好始终纯本地保存。
 
-- **Request Body**:
-```json
-{
-  "confirm": "我知道要删除远端数据"
-}
-```
-- **服务端处理逻辑**：
-  1. 比对 `confirm === "我知道要删除远端数据"`，不一致返回 `400 Bad Request`。
-  2. 将所有活跃记录标记为 `deleted=1, data=NULL`（或清空并分配新基线 seq）。
-  3. 清理 R2 中的媒体文件。
-  4. 返回更新后的游标。
-- **Response 200**:
-```json
-{
-  "ok": true,
-  "wiped": true,
-  "cursor": 200
-}
-```
+- **GET `/api/v1/settings`**：拉取当前 `uid` 的云端 AI 配置快照。
+  - **Response 200**: `{ "ok": true, "userId": "usr_...", "exists": true, "updatedAt": 1763184000000, "settings": { "models": { "providers": {}, "assignments": {} }, "ai": {} } }`
+- **PUT `/api/v1/settings`**：上传当前 `uid` 的 AI 配置快照。若 `models.providers` 为空或不包含任何可用供应商配置，服务端返回 `400 { "ok": false, "code": "empty_ai_config" }`，拒绝覆盖。
+
+---
+
+### 3.6 危险区清空远端：`POST /api/v1/wipe`
+**安全限制（家庭组模式）**：客户端设备禁止直接清空全空间远端数据，调用 `/api/v1/wipe` 将直接返回 `403 Forbidden`。清空全量远端数据必须由管理员在同步服务管理后台（`/settings`）输入确认短语 `我知道要删除远端数据` 后执行。
 
 ---
 
